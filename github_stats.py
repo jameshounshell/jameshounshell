@@ -119,6 +119,7 @@ class Queries(object):
             direction: DESC
         }},
         isFork: false,
+        ownerAffiliations: [OWNER, ORGANIZATION_MEMBER],
         after: {"null" if owned_cursor is None else '"'+ owned_cursor +'"'}
     ) {{
       pageInfo {{
@@ -203,15 +204,26 @@ query {
     def contribs_by_year(year: str) -> str:
         """
         :param year: year to query for
-        :return: portion of a GraphQL query with desired info for a given year
+        :return: portion of a GraphQL query with per-repository contribution
+                 counts for a given year, so totals can be filtered by owner
         """
+        by_repo = "\n".join(
+            f"""      {kind}(maxRepositories: 100) {{
+        repository {{ nameWithOwner }}
+        contributions {{ totalCount }}
+      }}"""
+            for kind in ("commitContributionsByRepository",
+                         "issueContributionsByRepository",
+                         "pullRequestContributionsByRepository",
+                         "pullRequestReviewContributionsByRepository"))
         return f"""
     year{year}: contributionsCollection(
         from: "{year}-01-01T00:00:00Z",
         to: "{int(year) + 1}-01-01T00:00:00Z"
     ) {{
-      contributionCalendar {{
-        totalContributions
+{by_repo}
+      repositoryContributions(first: 100) {{
+        nodes {{ repository {{ nameWithOwner }} }}
       }}
     }}
 """
@@ -240,8 +252,12 @@ class Stats(object):
                  session: aiohttp.ClientSession,
                  exclude_repos: Optional[Set] = None,
                  exclude_langs: Optional[Set] = None,
-                 ignore_forked_repos: bool = False):
+                 ignore_forked_repos: bool = False,
+                 included_owners: Optional[Set] = None):
         self.username = username
+        # Only repos owned by these accounts count, public or private. Defaults
+        # to the user alone, so an employer's org never leaks into the totals.
+        self._included_owners = {o.lower() for o in (included_owners or {username})}
         self._ignore_forked_repos = ignore_forked_repos
         self._exclude_repos = set() if exclude_repos is None else exclude_repos
         self._exclude_langs = set() if exclude_langs is None else exclude_langs
@@ -319,10 +335,11 @@ Languages:
                 repos += contrib_repos.get("nodes", [])
 
             for repo in repos:
-                if repo is None or repo.get("isPrivate"):
-                    # Public repositories only
+                if repo is None:
                     continue
                 name = repo.get("nameWithOwner")
+                if not self.included(name):
+                    continue
                 if name in self._repos or name in self._exclude_repos:
                     continue
                 self._repos.add(name)
@@ -359,6 +376,14 @@ Languages:
         langs_total = sum([v.get("size", 0) for v in self._languages.values()])
         for k, v in self._languages.items():
             v["prop"] = 100 * (v.get("size", 0) / langs_total)
+
+    def included(self, name_with_owner: Optional[str]) -> bool:
+        """
+        :return: whether a repo counts (its owner is on the allowlist)
+        """
+        if not name_with_owner:
+            return False
+        return name_with_owner.split("/")[0].lower() in self._included_owners
 
     @property
     async def name(self) -> str:
@@ -444,9 +469,15 @@ Languages:
             .get("data", {}) \
             .get("viewer", {}).values()
         for year in by_year:
-            self._total_contributions += year \
-                .get("contributionCalendar", {}) \
-                .get("totalContributions", 0)
+            for key, items in year.items():
+                if key == "repositoryContributions":
+                    self._total_contributions += sum(
+                        1 for n in items.get("nodes", [])
+                        if self.included(n.get("repository", {}).get("nameWithOwner")))
+                    continue
+                for item in items:
+                    if self.included(item.get("repository", {}).get("nameWithOwner")):
+                        self._total_contributions += item.get("contributions", {}).get("totalCount", 0)
         return self._total_contributions
 
     @property

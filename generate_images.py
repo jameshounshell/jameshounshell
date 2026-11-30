@@ -109,10 +109,14 @@ async def main() -> None:
     ignore_forked_repos = os.getenv("EXCLUDE_FORKED_REPOS")
     ignore_forked_repos = (not not ignore_forked_repos 
                            and ignore_forked_repos.strip().lower() != "false")
+    included_owners = os.getenv("INCLUDED_OWNERS")
+    included_owners = ({x.strip() for x in included_owners.split(",") if x.strip()}
+                       if included_owners else None)
     async with aiohttp.ClientSession() as session:
         s = Stats(user, access_token, session, exclude_repos=exclude_repos,
                   exclude_langs=exclude_langs,
-                  ignore_forked_repos=ignore_forked_repos)
+                  ignore_forked_repos=ignore_forked_repos,
+                  included_owners=included_owners)
         await asyncio.gather(generate_languages(s), generate_overview(s))
 
 if __name__ == "__main__":
